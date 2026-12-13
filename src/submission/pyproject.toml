@@ -1,0 +1,18 @@
+[project]
+name = "project3-submission"
+version = "0.1.0"
+description = "Environment for make_submission_stack.py, matching the Colab runtime sk_stack.joblib was trained on"
+requires-python = "==3.12.*"
+dependencies = [
+    # pinned to the versions stored in artifacts/sk_stack.joblib (pickles only load reliably with these)
+    "numpy==2.4.6",
+    "scikit-learn==1.9.1",
+    "xgboost==3.3.0",
+    "lightgbm>=4.6,<5",
+    "pandas==2.2.3",  # same as the dev env that built the training features (data.ipynb)
+    "scipy",
+    "joblib",
+]
+
+[tool.uv]
+package = false

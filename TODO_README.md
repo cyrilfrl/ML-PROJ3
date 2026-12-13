@@ -21,3 +21,5 @@ Models:
 
 Submission:
 - [ ] run on all the data (more data)
+
+Use: uv run --project src/submission python src/submission/submission_final.py

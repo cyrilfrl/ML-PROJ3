@@ -77,12 +77,18 @@ def interp_to_n(values: np.ndarray, n=50):
     x_new = np.linspace(0, 1, n)
     return np.interp(x_new, x_old, values)
 
+def interp_angle_to_n(values: np.ndarray, n=50):
+    """Interpolate an angle in degrees through sin/cos, so 350° -> 10° goes through 0°, not 180°."""
+    rad = np.radians(np.asarray(values, dtype=float))
+    s, c = interp_to_n(np.sin(rad), n), interp_to_n(np.cos(rad), n)
+    return np.degrees(np.arctan2(s, c)) % 360
+
 def interpolate_timeseries(df: pd.DataFrame, n=50):
     df["t_interp"] = df["t_agg"].apply(interp_to_n, n=n)
     df["lon_interp"] = df["lon_agg"].apply(interp_to_n, n=n)
     df["lat_interp"] = df["lat_agg"].apply(interp_to_n, n=n)
     df["sog_interp"] = df["sog_agg"].apply(interp_to_n, n=n)
-    df["cog_interp"] = df["cog_agg"].apply(interp_to_n, n=n)
+    df["cog_interp"] = df["cog_agg"].apply(interp_angle_to_n, n=n)
     return df
 
 def calc_timeseries_stats(df: pd.DataFrame, col: str) -> pd.DataFrame:
@@ -119,28 +125,6 @@ def replace_nan_with_zero(values):
     values[np.isnan(values)] = 0
     return values
 
-
-
-
-# # --- step functions -------------------------------------------------------
-# def drop_missing(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
-#     return df.dropna(subset=cols)
-
-# def clip_outliers(df: pd.DataFrame, col: str, q: float = 0.99) -> pd.DataFrame:
-#     upper = df[col].quantile(q)
-#     return df.assign(**{col: df[col].clip(upper=upper)})
-
-# def add_features(df: pd.DataFrame) -> pd.DataFrame:
-#     return df.assign(
-#         log_price=np.log1p(df["price"]),
-#         price_per_m2=lambda d: d["price"] / d["surface"],  # lambda sees the current frame
-#     )
-
-# def encode(df: pd.DataFrame, cat_cols: list[str]) -> pd.DataFrame:
-#     return pd.get_dummies(df, columns=cat_cols, drop_first=True)
-
-# # --- pipeline ----------------------------------------------------------------
-
 def compute_dt(df: pd.DataFrame, col: str = "t_interp") -> pd.DataFrame:
     df["dt_interp"] = df[col].apply(lambda t: np.diff(t, prepend=t[:1]))
     return df
@@ -148,8 +132,8 @@ def compute_dt(df: pd.DataFrame, col: str = "t_interp") -> pd.DataFrame:
 def fill_dimensions(df_train, df_test=None):
     cols = ["width", "length"]
     complete = df_train[cols].dropna()
-    width_model = KNeighborsRegressor(n_neighbors=5).fit(complete[["length"]], complete["width"])
-    length_model = KNeighborsRegressor(n_neighbors=5).fit(complete[["width"]], complete["length"])
+    width_model = KNeighborsRegressor(n_neighbors=29).fit(complete[["length"]], complete["width"])
+    length_model = KNeighborsRegressor(n_neighbors=20).fit(complete[["width"]], complete["length"])
 
     def _fill(df):
         df = df.copy()
@@ -228,11 +212,22 @@ def add_motion_features(df):
     df["bearing_cos"] = np.cos(np.radians(bearing))
     return df
 
+def load_imputer(target: str):
+    """XGBoost imputer trained in missing.ipynb. Prefers the native JSON export (loads with any
+    XGBoost version), falls back to the joblib pickle (needs the XGBoost version it was saved with)."""
+    path = ARTIFACTS_DIR / f"imputer_{target}.json"
+    if path.exists():
+        from xgboost import XGBRegressor
+        model = XGBRegressor()
+        model.load_model(str(path))
+    else:
+        model = joblib.load(ARTIFACTS_DIR / f"imputer_{target}.joblib")
+    return model.set_params(device="cpu")
+
 def impute_missing_timeseries(df_agg: pd.DataFrame) -> pd.DataFrame:
     """Fill missing sog, cog and heading in an aggregated table (one row per track,
     *_agg list columns) using the XGBoost imputers trained in missing.ipynb."""
-    models = {t: joblib.load(ARTIFACTS_DIR / f"imputer_{t}.joblib").set_params(device="cpu")
-              for t in ["sog", "cog", "heading"]}
+    models = {t: load_imputer(t) for t in ["sog", "cog", "heading"]}
     feats = ["t", "lat", "lon", "length", "width", "speed_calc", "bearing_sin", "bearing_cos"]
 
     def sincos(deg):
@@ -424,6 +419,151 @@ def add_spatial_te(train_df, test_df, cell=0.1, stopped=False, n_splits=5, seed=
     test_df = test_df.merge(te, on="track_id", how="left")
     return train_df, test_df
 
+# columns needed to (re)compute the spatial target encoding
+TE_SRC_COLS = ["track_id", "vessel_id", "label", "lat_interp", "lon_interp", "sog_interp"]
+
+def spatial_te(fit_df, apply_df):
+    """geo_* and geo_stop_* features, indexed by track_id.
+
+    Rows of fit_df get out-of-fold encodings (grouped folds inside fit_df only).
+    Rows of apply_df are encoded with the labels of all of fit_df.
+    """
+    fit = fit_df[TE_SRC_COLS].reset_index(drop=True)
+    app = apply_df[["track_id", "lat_interp", "lon_interp", "sog_interp"]].reset_index(drop=True)
+    for stopped in (False, True):
+        fit, app = add_spatial_te(fit, app, stopped=stopped)
+    return (fit.set_index("track_id").filter(regex="^geo_"),
+            app.set_index("track_id").filter(regex="^geo_"))
+
+def grouped_te_folds(X, y, groups, te_src, n_splits, seed=SEED):
+    """StratifiedGroupKFold splits of X, with the geo_* encodings recomputed inside each fold.
+
+    The geo_* columns saved in X were fit on all of X, so in a plain CV the training rows
+    would carry labels of the validation tracks. Here the training fold gets out-of-fold
+    encodings from the training fold only, and the validation fold is encoded from the
+    training fold only. NaN (track never in an encoded cell) is filled with the training-fold median.
+
+    Returns a list of (train_idx, val_idx, geo_train, geo_val), to be used with grouped_te_cv.
+    """
+    geo_cols = [c for c in X.columns if c.startswith("geo_")]
+    cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    folds = []
+    for tr, va in cv.split(X, y, groups):
+        te_tr, te_va = spatial_te(te_src.loc[X.index[tr]], te_src.loc[X.index[va]])
+        te_tr = te_tr.reindex(index=X.index[tr], columns=geo_cols)
+        te_va = te_va.reindex(index=X.index[va], columns=geo_cols)
+        med = te_tr.median()
+        folds.append((tr, va, te_tr.fillna(med), te_va.fillna(med)))
+    return folds
+
+def grouped_te_cv(model, X, y, folds, verbose=False):
+    """Accuracy of `model` on each fold of grouped_te_folds (y: encoded labels, numpy array)."""
+    from sklearn.base import clone
+    from sklearn.metrics import accuracy_score
+
+    y = np.asarray(y)
+    scores = []
+    for k, (tr, va, te_tr, te_va) in enumerate(folds, start=1):
+        X_tr, X_va = X.iloc[tr].copy(), X.iloc[va].copy()
+        X_tr[te_tr.columns] = te_tr.to_numpy()
+        X_va[te_va.columns] = te_va.to_numpy()
+        fitted = clone(model).fit(X_tr, y[tr])
+        scores.append(accuracy_score(y[va], fitted.predict(X_va)))
+        if verbose:
+            print(f"[fold {k}/{len(folds)}] accuracy={scores[-1]:.4f}")
+    return np.array(scores)
+
+def grouped_te_oof(model, X, y, folds, verbose=False):
+    """Out-of-fold predict_proba of `model` over the folds of grouped_te_folds.
+
+    Returns (oof, fold_models): oof[i] comes from the model that did not see track i's vessel.
+    """
+    from sklearn.base import clone
+    from sklearn.metrics import accuracy_score
+
+    y = np.asarray(y)
+    oof, models = None, []
+    for k, (tr, va, te_tr, te_va) in enumerate(folds, start=1):
+        X_tr, X_va = X.iloc[tr].copy(), X.iloc[va].copy()
+        X_tr[te_tr.columns] = te_tr.to_numpy()
+        X_va[te_va.columns] = te_va.to_numpy()
+        fitted = clone(model).fit(X_tr, y[tr])
+        proba = fitted.predict_proba(X_va)
+        if oof is None:
+            oof = np.full((len(X), proba.shape[1]), np.nan)
+        oof[va] = proba
+        models.append(fitted)
+        if verbose:
+            print(f"[fold {k}/{len(folds)}] accuracy={accuracy_score(y[va], proba.argmax(1)):.4f}")
+    return oof, models
+
+
+# --- vessel-level (cross-track) features ---------------------------------------------
+
+def link_endpoints(tracks: pd.DataFrame, static: pd.DataFrame) -> pd.DataFrame:
+    """First/last position of each track and its raw length/width (before any filling), indexed by track_id."""
+    tracks = tracks.reset_index() if "track_id" not in tracks.columns else tracks
+    static = static.reset_index() if "track_id" not in static.columns else static
+    g = tracks.sort_values(["track_id", "t"]).groupby("track_id")
+    ends = pd.DataFrame({"lat0": g["lat"].first(), "lon0": g["lon"].first(),
+                         "lat1": g["lat"].last(), "lon1": g["lon"].last()})
+    return ends.join(static.set_index("track_id")[["length", "width"]])
+
+def build_links(ends: pd.DataFrame, max_km: float = 5.0) -> pd.DataFrame:
+    """Candidate same-vessel links: same raw (length, width), both known, and the end of one track
+    within max_km of the start of the other. One row per unordered pair: [a, b, km] (a < b)."""
+    known = ends.dropna(subset=["length", "width"])
+    parts = []
+    for _, grp in known.groupby(["length", "width"]):
+        if len(grp) < 2:
+            continue
+        ids = grp.index.to_numpy()
+        # d[i, j] = distance from the end of track i to the start of track j
+        d = _haversine(grp["lat1"].to_numpy()[:, None], grp["lon1"].to_numpy()[:, None],
+                       grp["lat0"].to_numpy()[None, :], grp["lon0"].to_numpy()[None, :])
+        np.fill_diagonal(d, np.inf)
+        d = np.minimum(d, d.T)  # either direction
+        i, j = np.nonzero(np.triu(d < max_km, k=1))
+        parts.append(pd.DataFrame({"a": ids[i], "b": ids[j], "km": d[i, j]}))
+    if not parts:
+        return pd.DataFrame(columns=["a", "b", "km"])
+    return pd.concat(parts, ignore_index=True)
+
+def link_features(track_ids, proba: np.ndarray, links: pd.DataFrame, classes, max_km: float = 5.0) -> pd.DataFrame:
+    """Stacking features for one pool of tracks, from the links whose two ends are both in the pool.
+
+    proba: predicted probabilities of these tracks (out-of-fold in training).
+    Returns, indexed by track_id: p_<c> (own proba), deg (number of links), grp_size (size of the
+    connected component), grp_<c> (mean proba of the other tracks of the component), hop_<c> (mean
+    proba of the direct neighbours). grp_/hop_ are NaN for tracks without links.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    idx = pd.Index(track_ids)
+    n, proba = len(idx), np.asarray(proba, dtype=float)
+    e = links[(links["km"] < max_km) & links["a"].isin(idx) & links["b"].isin(idx)]
+    i, j = idx.get_indexer(e["a"]), idx.get_indexer(e["b"])
+    A = coo_matrix((np.ones(2 * len(i)), (np.r_[i, j], np.r_[j, i])), shape=(n, n)).tocsr()
+    A.data[:] = 1.0  # duplicates count once
+
+    deg = np.asarray(A.sum(axis=1)).ravel()
+    _, comp = connected_components(A, directed=False)
+    size = np.bincount(comp)[comp]
+    comp_sum = np.zeros((comp.max() + 1, proba.shape[1]))
+    np.add.at(comp_sum, comp, proba)
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        grp = (comp_sum[comp] - proba) / (size - 1)[:, None]
+        hop = (A @ proba) / deg[:, None]
+    grp[size == 1], hop[deg == 0] = np.nan, np.nan
+
+    cols = {f"p_{c}": proba[:, k] for k, c in enumerate(classes)}
+    cols |= {"deg": deg, "grp_size": size}
+    cols |= {f"grp_{c}": grp[:, k] for k, c in enumerate(classes)}
+    cols |= {f"hop_{c}": hop[:, k] for k, c in enumerate(classes)}
+    return pd.DataFrame(cols, index=idx)
+
 def _rate(t, x, angle=False):
     dx, dt = np.diff(np.asarray(x, float)), np.diff(np.asarray(t, float))
     if angle:
@@ -515,3 +655,62 @@ def add_circular_features(df: pd.DataFrame) -> pd.DataFrame:
                 "lat_plus_lon", "lat_minus_lon", "area", "width_length_ratio"]
     df[new_cols] = df[new_cols].fillna(df[new_cols].median())
     return df
+
+def _fit_spatial_table(fit_cells, fit_labels, classes, alpha):
+    joined = fit_cells.merge(fit_labels, on="track_id")
+    counts = pd.crosstab(joined["cell"], joined["label"])
+    counts = counts.reindex(columns=classes, fill_value=0)
+    prior = fit_labels["label"].value_counts(normalize=True)
+    prior = prior.reindex(classes).fillna(0)
+    return (counts + alpha * prior).div(counts.sum(axis=1) + alpha, axis=0)
+
+
+def _apply_spatial_table(table, apply_cells, classes, prefix):
+    joined = apply_cells.merge(table, left_on="cell", right_index=True, how="left")
+    return (
+        joined.groupby("track_id")[classes]
+        .mean()
+        .add_prefix(prefix)
+    )
+
+
+def fit_spatial_te_tables(fit_df, classes=None, cell=0.1, alpha=5):
+    """Fit smoothed geo_ and geo_stop_ class-proportion tables."""
+    classes = list(classes or sorted(fit_df["label"].dropna().unique()))
+    labels = fit_df[["track_id", "label"]]
+    tables = {}
+
+    for stopped in (False, True):
+        prefix = f"geo{'_stop' if stopped else ''}_"
+        tables[prefix] = _fit_spatial_table(
+            _cells(fit_df, cell, stopped),
+            labels,
+            classes,
+            alpha,
+        )
+
+    return tables
+
+
+def apply_spatial_te_tables(tables, apply_df, classes, cell=0.1):
+    """Apply fitted geographic tables; rows with no matching cells remain NaN."""
+    result = pd.DataFrame(
+        index=pd.Index(apply_df["track_id"], name="track_id")
+    )
+
+    for stopped in (False, True):
+        prefix = f"geo{'_stop' if stopped else ''}_"
+        encoded = _apply_spatial_table(
+            tables[prefix],
+            _cells(apply_df, cell, stopped),
+            classes,
+            prefix,
+        )
+        result = result.join(encoded)
+
+    columns = [
+        f"{prefix}{class_name}"
+        for prefix in ("geo_", "geo_stop_")
+        for class_name in classes
+    ]
+    return result.reindex(columns=columns)
